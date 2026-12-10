@@ -3,444 +3,387 @@
 Reads the single input file in /input, solves every case exactly, and
 writes one optimal total value per line to /output.
 
-Method per case: all-fit shortcut; meet-in-the-middle via per-half
-Pareto frontiers for n <= 34; otherwise SWAR packed-field dynamic
-programming over capacities or values (grouped by weight or value
-when duplicates dominate), with an LP-bound core reduction fallback
-for shapes where packed DP would be too wide.
+Method per case: all-fit shortcut; SWAR packed-field DP for tiny
+cases; meet-in-the-middle via packed-integer Pareto frontiers for
+n <= 34 (SWAR when cheap, subset enumeration as last resort);
+otherwise SWAR packed-field DP over capacities or values with
+minimal field width, grouped by weight/value when duplicates
+dominate, preceded by an LP-bound core reduction when the packed
+DP digit work would be heavy.
 """
 
 import os
-from array import array
 from bisect import bisect_right
-from itertools import accumulate
+from collections import Counter
+from itertools import accumulate, groupby
+from operator import itemgetter
 
 
-_cap_cache = {}
+def list_dp(pairs, W):
+    dp = [0] * (W + 1)
+    for w, v in pairs:
+        dp[w:] = [x if (x := b + v) > a else a for a, b in zip(dp[w:], dp)]
+    return dp[W]
 
+def _frontier(pairs, W, fmax, sh, M):
+    # packed states: key = (w << sh) | (M - v); sort = w asc, v desc
+    front = [M]
+    for wi, vi in pairs:
+        add = (wi << sh) - vi
+        cand = [x + add for x in front]
+        merged = sorted(front + cand)
+        lows = [x & M for x in merged]
+        best = list(accumulate(lows, min))
+        front = [x for x, p in zip(merged, [M + 1] + best[:-1]) if (x & M) < p and (x >> sh) <= W]
+        if len(front) > fmax:
+            return None
+    return front
 
-def _cap_consts(W, B):
-    key = (W, B)
-    c = _cap_cache.get(key)
-    if c is None:
-        F = (1 << B) - 1
-        ONES = ((1 << ((W + 1) * B)) - 1) // F
-        FULL = ONES * F
-        HALL = ONES << (B - 1)
-        c = (F, ONES, FULL, HALL, {})
-        _cap_cache[key] = c
-    return c
+def _enum_half(part, W, sh):
+    M = (1 << sh) - 1
+    keys = [0]
+    for w, v in part:
+        add = (w << sh) | v
+        keys += [x + add for x in keys]
+    keys = [x for x in keys if (x >> sh) <= W]
+    keys.sort()
+    vs = [x & M for x in keys]
+    mx = list(accumulate(vs, max))
+    keep = [x for x, p in zip(keys, [-1] + mx[:-1]) if (x & M) > p]
+    return [x >> sh for x in keep], [x & M for x in keep]
 
+def _combine(pw1, pv1, pw2, pv2, W):
+    if len(pw1) > len(pw2):
+        pw1, pv1, pw2, pv2 = pw2, pv2, pw1, pv1
+    br = bisect_right
+    return max((v1 + pv2[br(pw2, W - w1) - 1] for w1, v1 in zip(pw1, pv1)), default=0)
 
-def swar_cap_ungrouped(items, W, total_v):
-    B = 32 if total_v < (1 << 31) else 64
-    tc = 'I' if B == 32 else 'Q'
-    F, ONES, FULL, HALL, masks = _cap_consts(W, B)
+def halves(pairs, W, tv):
+    # Returns None when a half frontier aborts (caller may prefer SWAR).
+    h = len(pairs) // 2
+    sh = tv.bit_length() or 1
+    M = (1 << sh) - 1
+    f1 = _frontier(pairs[:h], W, 512, sh, M)
+    f2 = _frontier(pairs[h:], W, 512, sh, M)
+    if f1 is None or f2 is None:
+        return None
+    pw1 = [x >> sh for x in f1]; pv1 = [M - (x & M) for x in f1]
+    pw2 = [x >> sh for x in f2]; pv2 = [M - (x & M) for x in f2]
+    return _combine(pw1, pv1, pw2, pv2, W)
+
+def enum_halves(pairs, W, tv):
+    h = len(pairs) // 2
+    sh = tv.bit_length() or 1
+    pw1, pv1 = _enum_half(pairs[:h], W, sh)
+    pw2, pv2 = _enum_half(pairs[h:], W, sh)
+    return _combine(pw1, pv1, pw2, pv2, W)
+
+def small_n_solve(pairs, W, tv):
+    ch = _swar_choice(pairs, W, tv)
+    if ch[8] or ch[9]:
+        dig_best, eff_best = (ch[4], ch[6]) if ch[0] <= ch[1] else (ch[5], ch[7])
+        if eff_best * dig_best <= 300000:
+            return _swar_run(pairs, W, tv, ch)
+    r = halves(pairs, W, tv)
+    if r is not None:
+        return r
+    return enum_halves(pairs, W, tv)
+
+def pareto(pairs, W, fmax, tv):
+    sh = tv.bit_length() or 1
+    M = (1 << sh) - 1
+    front = _frontier(pairs, W, fmax, sh, M)
+    if front is None:
+        return None
+    return M - (front[-1] & M)
+
+def swar_cap(pairs, W, tv, grouped):
+    B = tv.bit_length() + 1
     k = B - 1
+    F = (1 << B) - 1
+    ONES = ((1 << ((W + 1) * B)) - 1) // F
+    FULL = ONES * F
+    HALL = ONES << k
+    dig = (W + 1) * B // 30 + 1
     X = 0
-    last_w = -1
-    s = 0
-    mk = FULL
-    for w, v in items:
-        if w != last_w:
-            last_w = w
-            s = w * B
-            mk = masks.get(w)
-            if mk is None:
-                mk = FULL ^ ((1 << s) - 1)
-                masks[w] = mk
-        C = ((X << s) + v * ONES) & mk
-        d = (X | HALL) - C
-        m = d & HALL
-        m -= m >> k
-        X = C ^ ((X ^ C) & m)
-    a = array(tc)
-    a.frombytes(X.to_bytes((B // 8) * (W + 1), 'little'))
-    return max(a)
+    if grouped:
+        neg = [(w, -v) for w, v in pairs]
+        neg.sort()
+        masks = {}
+        for w, grp in groupby(neg, itemgetter(0)):
+            vals = [-x[1] for x in grp]
+            pref = list(accumulate(vals, initial=0))
+            kmax = W // w
+            lp = len(vals)
+            if kmax > lp:
+                kmax = lp
+            X0 = X
+            for kk in range(1, kmax + 1):
+                s = kk * w
+                mk = masks.get(s)
+                if mk is None:
+                    mk = FULL ^ ((1 << (s * B)) - 1)
+                    masks[s] = mk
+                C = ((X0 << (s * B)) + pref[kk] * ONES) & mk
+                d = (X | HALL) - C
+                m = d & HALL
+                m -= m >> k
+                X = C ^ ((X ^ C) & m)
+    else:
+        pairs.sort()
+        if (W + 1) * B <= 4000000:
+            masks = {}
+            steps = []
+            for w, v in pairs:
+                s = w * B
+                mk = masks.get(s)
+                if mk is None:
+                    mk = FULL ^ ((1 << s) - 1)
+                    masks[s] = mk
+                steps.append((s, v * ONES, mk))
+            for s, add, mk in steps:
+                C = ((X << s) + add) & mk
+                d = (X | HALL) - C
+                m = d & HALL
+                m -= m >> k
+                X = C ^ ((X ^ C) & m)
+        else:
+            steps = [(w * B, v * ONES) for w, v in pairs]
+            for s, add in steps:
+                C = ((X << s) + add) & (FULL ^ ((1 << s) - 1))
+                d = (X | HALL) - C
+                m = d & HALL
+                m -= m >> k
+                X = C ^ ((X ^ C) & m)
+    return (X >> (W * B)) & F
 
-
-def swar_cap_grouped(groups, W, total_v):
-    B = 32 if total_v < (1 << 31) else 64
-    tc = 'I' if B == 32 else 'Q'
-    F, ONES, FULL, HALL, masks = _cap_consts(W, B)
+def swar_val(pairs, W, tv, grouped):
+    V = tv
+    if grouped:
+        lst = [(v, w) for w, v in pairs]
+        lst.sort()
+        groups = []
+        maxpref = 0
+        for v, grp in groupby(lst, itemgetter(0)):
+            ws_ = [x[1] for x in grp]
+            pref = list(accumulate(ws_, initial=0))
+            kmax = V // v
+            if kmax > len(ws_):
+                kmax = len(ws_)
+            if pref[kmax] > maxpref:
+                maxpref = pref[kmax]
+            groups.append((v, pref, kmax))
+        B = (W + 1 + maxpref).bit_length() + 1
+    else:
+        maxw = max(w for w, v in pairs)
+        B = (W + 1 + maxw).bit_length() + 1
     k = B - 1
-    X = 0
-    for w, pref in groups:
-        kmax = W // w
-        if kmax > len(pref) - 1:
-            kmax = len(pref) - 1
-        X0 = X
-        for kk in range(1, kmax + 1):
-            s = kk * w
-            C = ((X0 << (s * B)) + pref[kk] * ONES) & FULL
-            mk = masks.get(s)
-            if mk is None:
-                mk = FULL ^ ((1 << (s * B)) - 1)
-                masks[s] = mk
-            C &= mk
-            d = (X | HALL) - C
-            m = d & HALL
-            m -= m >> k
-            X = C ^ ((X ^ C) & m)
-    a = array(tc)
-    a.frombytes(X.to_bytes((B // 8) * (W + 1), 'little'))
-    return max(a)
-
-
-def swar_val_ungrouped(items, W, total_v):
-    V = total_v
-    B = 64
     F = (1 << B) - 1
     ONES = ((1 << ((V + 1) * B)) - 1) // F
     FULL = ONES * F
-    HALL = ONES << (B - 1)
-    k = B - 1
+    HALL = ONES << k
     X = (W + 1) * ONES & ~F
-    last_v = -1
-    s = 0
-    for w, v in items:
-        if v != last_v:
-            last_v = v
-            s = v * B
-        C = (X << s) + w * ONES
-        d = (X | HALL) - C
-        m = d & HALL
-        m -= m >> k
-        X = X ^ ((X ^ C) & m)
-    X &= FULL
-    a = array('Q')
-    a.frombytes(X.to_bytes(8 * (V + 1), 'little'))
-    for i in range(V, -1, -1):
-        if a[i] <= W:
-            return i
-    return 0
-
-
-def swar_val_grouped(groups, W, total_v):
-    V = total_v
-    B = 64
-    F = (1 << B) - 1
-    ONES = ((1 << ((V + 1) * B)) - 1) // F
-    FULL = ONES * F
-    HALL = ONES << (B - 1)
-    k = B - 1
-    X = (W + 1) * ONES & ~F
-    for v, pref in groups:
-        kmax = V // v
-        if kmax > len(pref) - 1:
-            kmax = len(pref) - 1
-        X0 = X
-        for kk in range(1, kmax + 1):
-            C = (X0 << (kk * v * B)) + pref[kk] * ONES
+    if grouped:
+        for v, pref, kmax in groups:
+            X0 = X
+            for kk in range(1, kmax + 1):
+                C = (X0 << (kk * v * B)) + pref[kk] * ONES
+                d = (X | HALL) - C
+                m = d & HALL
+                m -= m >> k
+                X = X ^ ((X ^ C) & m)
+    else:
+        pairs.sort(key=itemgetter(1))
+        steps = [(v * B, w * ONES) for w, v in pairs]
+        for s, add in steps:
+            C = (X << s) + add
             d = (X | HALL) - C
             m = d & HALL
             m -= m >> k
             X = X ^ ((X ^ C) & m)
     X &= FULL
-    a = array('Q')
-    a.frombytes(X.to_bytes(8 * (V + 1), 'little'))
-    for i in range(V, -1, -1):
-        if a[i] <= W:
-            return i
-    return 0
-
-
-def frontier(items, W):
-    ws = [0]
-    vs = [0]
-    for w, v in items:
-        sw = [x + w for x in ws]
-        sv = [x + v for x in vs]
-        nw = []
-        nv = []
-        i = j = 0
-        la, lb = len(ws), len(sw)
-        best = -1
-        while i < la or j < lb:
-            if j >= lb or (i < la and ws[i] <= sw[j]):
-                cw, cv = ws[i], vs[i]
-                i += 1
-            else:
-                cw, cv = sw[j], sv[j]
-                j += 1
-            if cw > W:
-                continue
-            if cv > best:
-                if nw and nw[-1] == cw:
-                    nv[-1] = cv
-                else:
-                    nw.append(cw)
-                    nv.append(cv)
-                best = cv
-        ws, vs = nw, nv
-        if len(ws) > 30000:
-            return None
-    return ws, vs
-
-
-def halves_pareto(items, W):
-    h = len(items) // 2
-    f1 = frontier(items[:h], W)
-    if f1 is None:
-        return None
-    f2 = frontier(items[h:], W)
-    if f2 is None:
-        return None
-    ws1, vs1 = f1
-    ws2, vs2 = f2
-    if len(ws1) > len(ws2):
-        ws1, vs1, ws2, vs2 = ws2, vs2, ws1, vs1
-    best = 0
-    br = bisect_right
-    for w1, v1 in zip(ws1, vs1):
-        idx = br(ws2, W - w1) - 1
-        tot = v1 + vs2[idx]
-        if tot > best:
-            best = tot
-    return best
-
-
-def mitm(items, W):
-    h = len(items) // 2
-    left = items[:h]
-    right = items[h:]
-    sums2 = [0]
-    for w, v in right:
-        sums2 += [x + ((w << 64) | v) for x in sums2]
-    sums2 = [x for x in sums2 if (x >> 64) <= W]
-    sums2.sort()
-    pruned = []
-    best_v = -1
-    for x in sums2:
-        v = x & ((1 << 64) - 1)
-        if v > best_v:
-            pruned.append(x)
-            best_v = v
-    sums1 = [0]
-    for w, v in left:
-        sums1 += [x + ((w << 64) | v) for x in sums1]
-    sums1 = [x for x in sums1 if (x >> 64) <= W]
-    sums1.sort(reverse=True)
-    best = 0
-    j = 0
-    lp = len(pruned)
-    for x in sums1:
-        w1 = x >> 64
-        v1 = x & ((1 << 64) - 1)
-        rem = W - w1
-        while j < lp and (pruned[j] >> 64) <= rem:
-            j += 1
-        tot = v1 + (pruned[j - 1] & ((1 << 64) - 1))
-        if tot > best:
-            best = tot
-    return best
-
-
-def pareto(items, W, abort_above):
-    ws = [0]
-    vs = [0]
-    for w, v in items:
-        sw = [x + w for x in ws]
-        sv = [x + v for x in vs]
-        nw = []
-        nv = []
-        i = j = 0
-        la, lb = len(ws), len(sw)
-        best = -1
-        while i < la or j < lb:
-            if j >= lb or (i < la and ws[i] <= sw[j]):
-                cw, cv = ws[i], vs[i]
-                i += 1
-            else:
-                cw, cv = sw[j], sv[j]
-                j += 1
-            if cw > W:
-                continue
-            if cv > best:
-                if nw and nw[-1] == cw:
-                    nv[-1] = cv
-                else:
-                    nw.append(cw)
-                    nv.append(cv)
-                best = cv
-        ws, vs = nw, nv
-        if len(ws) > abort_above:
-            return None
-    return vs[-1]
-
+    d = ((W * ONES) | HALL) - X
+    ge = (d & HALL) >> k
+    return (ge.bit_length() - 1) // B
 
 def core_reduce(items, W):
-    # Fix items that every optimal solution agrees on, using fractional
-    # (LP) bounds in efficiency order. With s the LP break item, removing
-    # an item before s refills from s onward, forcing in an item after s
-    # refills from the start, and the other two bounds equal the LP bound.
-    it = sorted((x for x in items if x[0] <= W), key=lambda x: x[1] / x[0], reverse=True)
+    # LP-bound core reduction (v1 logic, leaner): fix items every
+    # optimal solution agrees on, using fractional bounds in exact
+    # efficiency order. items pre-filtered w<=W.
+    # 80-bit scaled ratio key: exact order for weights <= 1e12
+    # (distinct ratios differ by >= 1/(w1*w2) > 2^-80)
+    it = sorted(items, key=lambda x: (x[1] << 80) // x[0], reverse=True)
     n = len(it)
     if n == 0:
         return 0, [], W
-    swapped = True
-    while swapped:
-        swapped = False
-        for i in range(n - 1):
-            if it[i][1] * it[i + 1][0] < it[i + 1][1] * it[i][0]:
-                it[i], it[i + 1] = it[i + 1], it[i]
-                swapped = True
-    ws = [x[0] for x in it]; vs = [x[1] for x in it]
+    ws, vs = [list(c) for c in zip(*it)]
+    if max(ws) > 10 ** 12 and any(vs[i] * ws[i + 1] < vs[i + 1] * ws[i] for i in range(n - 1)):
+        from functools import cmp_to_key
+        it.sort(key=cmp_to_key(
+            lambda a, b: (b[1] * a[0] > a[1] * b[0]) - (b[1] * a[0] < a[1] * b[0])))
+        ws = [x[0] for x in it]; vs = [x[1] for x in it]
     pw = list(accumulate(ws, initial=0)); pv = list(accumulate(vs, initial=0))
     br = bisect_right
     s = br(pw, W) - 1
     if s >= n:
-        return sum(vs), [], W - pw[n]
-    rem_s = W - pw[s]
-    Ub, Un, Ud = pv[s], rem_s * vs[s], ws[s]
-    cap = W; L = 0; S = set()
-    for i in range(n):
+        return pv[n], [], W - pw[n]
+    rem = W - pw[s]
+    Ub, Un, Ud = pv[s], rem * vs[s], ws[s]
+    # lower bound: prefix + greedy tail refill (break item cannot fit)
+    L = pv[s]; S = set(); cap = rem
+    for i in range(s + 1, n):
         if ws[i] <= cap:
             cap -= ws[i]; L += vs[i]; S.add(i)
-    cap = W; val = 0; taken = set()
-    for i in range(n):
-        if i == s: continue
-        if ws[i] <= cap:
-            cap -= ws[i]; val += vs[i]; taken.add(i)
-    if val > L: L, S = val, taken
-    mv = max(vs); mi = vs.index(mv)
-    if mv > L: L, S = mv, {mi}
+    s_prefix = True
+    mv = max(vs)
+    if mv > L:
+        L = mv; S = {vs.index(mv)}; s_prefix = False
+    eq = Un == (L - Ub) * Ud
     core = []; base_v = 0; base_w = 0
-    pws = pw[s]; pvs = pv[s]
-    for i in range(n):
-        if i < s:
-            C = rem_s + ws[i]
-            k = br(pw, pws + C) - 1
-            bo = pv[k] - vs[i]
-            no = (C - (pw[k] - pws)) * vs[k] if k < n else 0
-            do = ws[k] if k < n else 1
-            bi, ni, di = Ub, Un, Ud
-        elif i > s:
-            bo, no, do = Ub, Un, Ud
-            capi = W - ws[i]
-            k = br(pw, capi) - 1
-            bi = vs[i] + pv[k]
-            ni = (capi - pw[k]) * vs[k] if k < n else 0
-            di = ws[k] if k < n else 1
+    append = core.append
+    pws = pw[s]
+    C0 = pws + rem
+    # i < s: out-bound refills from s onward; in-bound is the LP bound.
+    # With the prefix lower bound, every i<s is in S.
+    for i in range(s):
+        k = br(pw, C0 + ws[i]) - 1
+        bo = pv[k] - vs[i]
+        if k < n:
+            no = (C0 + ws[i] - pw[k]) * vs[k]; do = ws[k]
         else:
-            k = br(pw, pw[s + 1] + rem_s) - 1
-            bo = pvs + pv[k] - pv[s + 1]
-            no = (rem_s - (pw[k] - pw[s + 1])) * vs[k] if k < n else 0
-            do = ws[k] if k < n else 1
-            capi = W - ws[s]
-            k = br(pw, capi) - 1
-            bi = vs[s] + pv[k]
-            ni = (capi - pw[k]) * vs[k] if k < n else 0
-            di = ws[k] if k < n else 1
-        if no < (L - bo) * do or (no <= (L - bo) * do and i in S):
+            no = 0; do = 1
+        t = (L - bo) * do
+        if no < t or (no == t and (s_prefix or i in S)):
             base_v += vs[i]; base_w += ws[i]
-        elif ni < (L - bi) * di or (ni <= (L - bi) * di and i not in S):
+        elif eq and not s_prefix and i not in S:
             pass
         else:
-            core.append(it[i])
+            append(it[i])
+    # i == s (break item)
+    k = br(pw, pw[s + 1] + rem) - 1
+    bo = pv[s] + pv[k] - pv[s + 1]
+    no = (rem - (pw[k] - pw[s + 1])) * vs[k] if k < n else 0
+    do = ws[k] if k < n else 1
+    k2 = br(pw, W - ws[s]) - 1
+    bi = vs[s] + pv[k2]
+    ni = (W - ws[s] - pw[k2]) * vs[k2] if k2 < n else 0
+    di = ws[k2] if k2 < n else 1
+    t = (L - bo) * do
+    if no < t or (no == t and s in S):
+        base_v += vs[s]; base_w += ws[s]
+    elif ni < (L - bi) * di or (ni == (L - bi) * di and s not in S):
+        pass
+    else:
+        append(it[s])
+    # i > s: out-bound is the LP bound; in-bound refills from the start
+    for i in range(s + 1, n):
+        if eq and i in S:
+            base_v += vs[i]; base_w += ws[i]
+            continue
+        k = br(pw, W - ws[i]) - 1
+        bi = vs[i] + pv[k]
+        if k < n:
+            ni = (W - ws[i] - pw[k]) * vs[k]; di = ws[k]
+        else:
+            ni = 0; di = 1
+        t = (L - bi) * di
+        if ni < t or (ni == t and i not in S):
+            pass
+        else:
+            append(it[i])
     return base_v, core, W - base_w
 
-def solve_core_fallback(items, W):
-    base_v = 0
-    for _pass in range(3):
-        bv, core, W2 = core_reduce(items, W)
-        base_v += bv
-        shrunk = len(core) != len(items)
-        items, W = core, W2
-        if not items:
-            return base_v
-        if sum(w for w, _ in items) <= W:
-            return base_v + sum(v for _, v in items)
-        if not shrunk or len(items) <= 34:
-            break
-    if len(items) <= 34:
-        r = halves_pareto(items, W)
-        if r is not None:
-            return base_v + r
-        return base_v + mitm(items, W)
-    r = pareto(items, W, abort_above=2000)
-    if r is not None:
-        return base_v + r
-    total_v = sum(v for _, v in items)
-    items = sorted(items)
-    return base_v + swar_cap_ungrouped(items, W, total_v)
+def _swar_choice(pairs, W, tv):
+    n = len(pairs)
+    cw = Counter(map(itemgetter(0), pairs))
+    steps_cap = sum(min(c, W // w) for w, c in cw.items())
+    Bcap = tv.bit_length() + 1
+    dig_cap = (W + 1) * Bcap // 30 + 1
+    Bval = (W + 1 + max(map(itemgetter(0), pairs))).bit_length() + 1
+    dig_val = (tv + 1) * Bval // 30 + 1
+    cap_ok = (W + 1) * Bcap <= 60000000
+    val_ok = (tv + 1) * Bval <= 60000000
+    g_cap = steps_cap * 20 + 3 * n + 10 * len(cw) < 20 * n
+    eff_cap = steps_cap if g_cap else n
+    cost_cap = eff_cap * 20 + eff_cap * dig_cap // 200
+    if val_ok and (dig_val <= dig_cap * 2 or tv <= (W + 1) * 4 or not cap_ok):
+        cv = Counter(map(itemgetter(1), pairs))
+        steps_val = sum(min(c, tv // v) for v, c in cv.items())
+        g_val = steps_val * 20 + 3 * n + 10 * len(cv) < 20 * n
+        eff_val = steps_val if g_val else n
+        cost_val = eff_val * 20 + eff_val * dig_val // 200
+    else:
+        g_val = False
+        eff_val = n
+        cost_val = n * 20 + n * dig_val // 200
+    if not cap_ok:
+        cost_cap = 10 ** 18
+    if not val_ok:
+        cost_val = 10 ** 18
+    return cost_cap, cost_val, g_cap, g_val, dig_cap, dig_val, eff_cap, eff_val, cap_ok, val_ok
 
+def _swar_run(pairs, W, tv, ch):
+    cost_cap, cost_val, g_cap, g_val = ch[0], ch[1], ch[2], ch[3]
+    if cost_cap <= cost_val:
+        return swar_cap(pairs, W, tv, g_cap)
+    return swar_val(pairs, W, tv, g_val)
 
 def solve_case(items, W):
-    if not items:
+    pairs = [(w, v) for w, v in items if w <= W and v > 0]
+    if not pairs:
         return 0
-    total_w = sum(w for w, _ in items)
-    total_v = sum(v for _, v in items)
-    if total_w <= W:
-        return total_v
-    n = len(items)
+    tw = sum(map(itemgetter(0), pairs))
+    tv = sum(map(itemgetter(1), pairs))
+    if tw <= W:
+        return tv
+    n = len(pairs)
+    if n * (W + 1) <= 3000:
+        return swar_cap(pairs, W, tv, False)
     if n <= 34:
-        r = halves_pareto(items, W)
+        return small_n_solve(pairs, W, tv)
+    ch = _swar_choice(pairs, W, tv)
+    cost_cap, cost_val, g_cap, g_val, dig_cap, dig_val, eff_cap, eff_val, cap_ok, val_ok = ch
+    if not cap_ok and not val_ok:
+        # Outside the contest guarantee: bounded Pareto, then the
+        # narrower SWAR side, then unbounded Pareto as last resort.
+        r = pareto(pairs, W, 300000, tv)
         if r is not None:
             return r
-        return mitm(items, W)
-    B = 32 if total_v < (1 << 31) else 64
-    cap_digits = (W + 1) * B // 30 + 1
-    val_digits = (total_v + 1) * 64 // 30 + 1
-    if cap_digits > 500000 and val_digits > 500000:
-        return solve_core_fallback(items, W)
-    cap_ops = n * 12 + n * cap_digits // 500
-    val_ops = n * 12 + n * val_digits // 500
-    cap_grouped = None
-    ws_set = set(w for w, _ in items)
-    if n > 3 * len(ws_set):
-        lst = [(w, -v) for w, v in items]
-        lst.sort()
-        groups = []
-        steps = 0
-        i = 0
-        while i < n:
-            w = lst[i][0]
-            j = i
-            vals = []
-            while j < n and lst[j][0] == w:
-                vals.append(-lst[j][1])
-                j += 1
-            groups.append((w, list(accumulate(vals, initial=0))))
-            kk = W // w
-            steps += kk if kk < len(vals) else len(vals)
-            i = j
-        g_ops = steps * 12 + steps * cap_digits // 500 + len(groups) * 20
-        if g_ops < cap_ops:
-            cap_ops = g_ops
-            cap_grouped = groups
-    val_grouped = None
-    vs_set = set(v for _, v in items)
-    if n > 3 * len(vs_set):
-        lst = [(v, w) for w, v in items]
-        lst.sort()
-        groups = []
-        steps = 0
-        i = 0
-        while i < n:
-            v = lst[i][0]
-            j = i
-            ws_ = []
-            while j < n and lst[j][0] == v:
-                ws_.append(lst[j][1])
-                j += 1
-            groups.append((v, list(accumulate(ws_, initial=0))))
-            kk = total_v // v
-            steps += kk if kk < len(ws_) else len(ws_)
-            i = j
-        g_ops = steps * 12 + steps * val_digits // 500 + len(groups) * 20
-        if g_ops < val_ops:
-            val_ops = g_ops
-            val_grouped = groups
-    if cap_ops <= val_ops:
-        if cap_grouped is not None:
-            return swar_cap_grouped(cap_grouped, W, total_v)
-        items = sorted(items)
-        return swar_cap_ungrouped(items, W, total_v)
-    if val_grouped is not None:
-        return swar_val_grouped(val_grouped, W, total_v)
-    items = sorted(items, key=lambda x: x[1])
-    return swar_val_ungrouped(items, W, total_v)
+        if (W + 1) * (tv.bit_length() + 1) <= 300000000:
+            return swar_cap(pairs, W, tv, g_cap)
+        if (tv + 1) * ((W + 1 + max(map(itemgetter(0), pairs))).bit_length() + 1) <= 300000000:
+            return swar_val(pairs, W, tv, g_val)
+        return pareto(pairs, W, 10 ** 9, tv)
+    if cost_cap <= cost_val:
+        dig_best, eff_best = dig_cap, eff_cap
+    else:
+        dig_best, eff_best = dig_val, eff_val
+    if eff_best * dig_best > 30000:
+        # Heavy SWAR digit work: LP core reduction first.
+        base = 0
+        cur, Wc = pairs, W
+        for _pass in range(3):
+            prev_len = len(cur)
+            bv, core, W2 = core_reduce(cur, Wc)
+            base += bv
+            core = [(w, v) for w, v in core if w <= W2]
+            if not core:
+                return base
+            if sum(map(itemgetter(0), core)) <= W2:
+                return base + sum(map(itemgetter(1), core))
+            shrunk = len(core) != prev_len
+            cur, Wc = core, W2
+            if not shrunk or len(cur) <= 64:
+                break
+            if _pass == 0 and len(cur) > 0.6 * prev_len:
+                break
+        tv_c = sum(map(itemgetter(1), cur))
+        if len(cur) <= 34:
+            return base + small_n_solve(cur, Wc, tv_c)
+        if len(cur) * (Wc + 1) <= 3000:
+            return base + swar_cap(cur, Wc, tv_c, False)
+        return base + _swar_run(cur, Wc, tv_c, _swar_choice(cur, Wc, tv_c))
+    return _swar_run(pairs, W, tv, ch)
 
 
 def main():
@@ -449,9 +392,8 @@ def main():
     with open('/input/' + name, 'rb') as fh:
         data = fh.read()
     nums = list(map(int, data.split()))
-    pos = 0
-    T = nums[pos]
-    pos += 1
+    pos = 1
+    T = nums[0]
     answers = []
     for _ in range(T):
         N = nums[pos]
@@ -459,7 +401,7 @@ def main():
         pos += 2
         seg = nums[pos:pos + 2 * N]
         pos += 2 * N
-        items = [(w, v) for w, v in zip(seg[0::2], seg[1::2]) if w <= W and v > 0]
+        items = list(zip(seg[0::2], seg[1::2]))
         answers.append(str(solve_case(items, W)))
     out = '/output/' + name[:-3] + '.out'
     with open(out, 'w') as fh:
